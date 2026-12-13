@@ -91,6 +91,80 @@ If NOT monitored, the following risks are undetected:
 - **GPU falls off bus (Xid 79)** → Hardware now has 7 GPUs, but K8s still advertises 8 → scheduler places job on the 8th slot which doesn't exist
 - **Partial recovery** → After device-plugin restart, it re-discovers only 6 of 8 GPUs (due to bus issue), but K8s cache still shows 8 → split-brain persists until next kubelet restart
 
+## Understanding Split-Brain Scenarios
+
+**Split-brain** means K8s (Scheduler) and the Node (Hardware) **disagree on reality**:
+
+### Scenario #1: Device-Plugin Crashed
+
+**Timeline:**
+1. Device-plugin running → Reports "8 GPUs available" → K8s caches it ✅
+2. Device-plugin CRASHES → Stops updating K8s ❌
+3. Hardware still has 8 GPUs ✅
+4. K8s doesn't know plugin crashed → Uses cached value ⚠️
+
+**Two different "truths":**
+- Scheduler believes: "8 GPUs available" → Places pod for GPU training ✅
+- Device-plugin: Not running → Can't allocate or manage GPUs ❌
+- Hardware: 8 GPUs physically present → Completely idle ❌
+
+**What happens when user submits a GPU job:**
+```bash
+$ kubectl apply -f gpu-training-job.yaml
+# Job requires: 1 GPU
+
+✅ Scheduler says: "Sure! Node has 8 GPUs, I'll place it here"
+❌ Pod starts, but device-plugin is dead...
+❌ CUDA initialization fails → Container crashes
+
+$ kubectl logs gpu-training-job-abc123
+CUDA Error: CUDA_VISIBLE_DEVICES not set
+Error: Device plugin unavailable
+ContainerStatus: CrashLoopBackOff (pod restarts 5, 10, 15 times)
+```
+
+**User sees:** "Cluster out of GPU capacity" (even though 8 GPUs are idle!)
+
+---
+
+### Scenario #2: GPU Hardware Failed (Xid 79)
+
+**Timeline:**
+1. All 8 GPUs working → K8s advertises 8 → Scheduler knows about 8 ✅
+2. GPU 8 falls off PCIe bus (electrical failure, Xid 79 error) ❌
+3. Only 7 GPUs left on hardware ⚠️
+4. K8s cache NOT updated → Still thinks 8 are available ⚠️
+
+**Two different "truths":**
+- Scheduler believes: "8 GPUs available" ✅ (but 1 is dead)
+- Hardware has: Only 7 GPUs ✅
+- GPU 8: Physically failed ❌
+
+**What happens when user submits a job requesting 8 GPUs:**
+```bash
+$ kubectl apply -f multi-gpu-training.yaml
+# Job requires: 8 GPUs (needs all of them)
+
+✅ Scheduler says: "Yes, all 8 GPUs available, pod scheduled"
+❌ Pod gets allocated GPU 8 (the broken one)
+❌ CUDA can't initialize on GPU 8 → Training fails
+   OR SILENT DATA CORRUPTION (worst case!)
+
+$ nvidia-smi on the node:
+GPU 0: OK ✅
+GPU 1: OK ✅
+GPU 2: OK ✅
+GPU 3: OK ✅
+GPU 4: OK ✅
+GPU 5: OK ✅
+GPU 6: OK ✅
+GPU 7: Xid 79 error (not responding) ❌
+```
+
+**User sees:** Training crashes OR produces wrong results (silent failure)
+
+---
+
 ## Visual Illustration
 
 ```
@@ -105,28 +179,33 @@ HEALTHY STATE:
 │          Node Hardware                  │
 │  nvidia-smi -L → 8 GPUs ✅              │
 └─────────────────────────────────────────┘
+      ✅ Both agree → Pods work correctly
 
-SPLIT-BRAIN SCENARIO (Device-Plugin Crashed):
+
+SPLIT-BRAIN #1 (Device-Plugin Crashed):
 ┌─────────────────────────────────────────┐
 │          Kubernetes (Scheduler)         │
 │  Allocatable GPU capacity: 8 GPUs       │
-│  (cached from last device-plugin update)│
+│  (cached, NOT UPDATED since plugin crash)
 └────────────────────┬────────────────────┘
-                     │ DISCONNECT!
-                     │ (device-plugin not running)
+                     │ DISCONNECT! ❌
+                     │ (device-plugin crashed)
 ┌────────────────────▼────────────────────┐
 │          Node Hardware                  │
 │  nvidia-smi -L → 8 GPUs ✅ (working!)   │
-│  But K8s doesn't know about them        │
+│  But K8s has NO WAY to allocate them    │
 └─────────────────────────────────────────┘
 
-RESULT:
-├─ Scheduler sees: 0 GPUs (thinks they're unavailable)
-├─ Hardware has: 8 GPUs (actually available)
-├─ Impact: Job requesting 1 GPU → FailedScheduling
-└─ User impact: "Cluster out of GPU capacity" (but it's not!)
+RESULT OF SPLIT-BRAIN #1:
+├─ Scheduler sees: 8 GPUs (outdated cached info)
+├─ Plugin status: DOWN (can't allocate)
+├─ Hardware has: 8 GPUs (idle, unreachable)
+├─ Pod placed on node: Yes ✅
+├─ Pod can use GPU: No ❌
+└─ User sees: "CrashLoopBackOff" - pod keeps crashing
 
-ANOTHER SPLIT-BRAIN (GPU Failed):
+
+SPLIT-BRAIN #2 (GPU Hardware Failed):
 ┌─────────────────────────────────────────┐
 │          Kubernetes (Scheduler)         │
 │  Allocatable GPU capacity: 8 GPUs       │
@@ -136,14 +215,14 @@ ANOTHER SPLIT-BRAIN (GPU Failed):
 ┌────────────────────▼────────────────────┐
 │          Node Hardware                  │
 │  nvidia-smi -L → 7 GPUs ✅ (1 missing)  │
-│  GPU 8 → fallen off PCIe bus (Xid 79)   │
+│  GPU 8 → Xid 79 error (fell off PCIe)   │
 └─────────────────────────────────────────┘
 
-RESULT:
-├─ Scheduler sees: 8 GPUs (but 1 is broken)
-├─ Pod gets scheduled → allocated GPU 8 (broken)
-├─ CUDA init fails OR silent data corruption
-└─ User impact: Training crash or wrong results
+RESULT OF SPLIT-BRAIN #2:
+├─ Scheduler sees: 8 GPUs (1 is dead)
+├─ Pod allocated: GPU 8 (the broken one) ❌
+├─ CUDA init: Fails OR silent data corruption
+└─ User sees: "Training crash" or "wrong results"
 ```
 
 ## Gap Covered
@@ -155,10 +234,32 @@ RESULT:
 - Device-plugin or GPU failures can go undetected
 - Split-brain scenarios (K8s thinks different from reality) are invisible
 - Scheduler places pods based on stale cached values
+- Users submit GPU jobs that **fail silently** or **crash repeatedly**
 
 **What this fills:**
 - Direct comparison: K8s advertised capacity vs `nvidia-smi` actual count
-- Detects device-plugin crashes or failures
-- Catches GPUs that have fallen off the bus
-- Alerts on capacity mismatches before pods fail
-- **Priority: P2** (affects GPU scheduling reliability)
+- Detects device-plugin crashes or failures **immediately** (before pods fail)
+- Catches GPUs that have fallen off the bus (Xid 79 errors)
+- **Alerts on mismatches BEFORE** users submit jobs
+- Prevents scenarios like:
+  - "Cluster says 32 GPUs available, but device-plugin crashed → 0 usable"
+  - "Job allocated GPU 8, but GPU 8 is dead → training crash"
+  - "50% cluster capacity lost silently due to partial device-plugin discovery"
+
+**Detection capability:**
+```bash
+# This check catches:
+1. Device-plugin total crash: K8s=8, Hardware=8, But plugin=DOWN ❌
+2. GPU hardware failure: K8s=8, Hardware=7 (Xid 79 detected) ❌
+3. Partial discovery: K8s=4, Hardware=8 (50% capacity invisible) ❌
+4. Complete plugin failure: K8s=0, Hardware=8 (100% capacity lost) ❌
+
+# Alert triggers IMMEDIATELY when mismatch detected
+# No need to wait for pod failures
+```
+
+**Impact when fixed:**
+- Operators see GPU capacity mismatches in **seconds** (not hours)
+- Root causes identified: device-plugin vs hardware failure vs partial recovery
+- Prevents "silent" training failures (wrong results, crashes)
+- **Priority: P2** (critical for reliability, medium urgency to implement)
