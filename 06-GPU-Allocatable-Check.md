@@ -225,6 +225,157 @@ RESULT OF SPLIT-BRAIN #2:
 └─ User sees: "Training crash" or "wrong results"
 ```
 
+## K8s-Side Diagnostic Guide (Why K8s Sees Only 4 GPUs)
+
+### Common K8s-Side Causes
+
+If K8s shows `4` but hardware has `8`, here are the K8s-layer reasons:
+
+1. **Device-Plugin ListAndWatch Stream Broke**
+   - Plugin sends GPUs 0-3 ✅, then socket connection dies ❌
+   - Kubelet never receives GPUs 4-7
+   - K8s caches partial list (4 only)
+
+2. **Device-Plugin Pod Restarted Mid-Discovery**
+   - Pod reports initial 4 GPUs to Kubelet ✅
+   - Pod gets OOMKilled before discovering remaining 4 ❌
+   - K8s registers only what was reported before crash
+
+3. **Kubelet Restart with Stale Plugin State**
+   - Device-plugin had reported 8 GPUs previously
+   - Device-plugin crashes, restarts with broken discovery (4 GPUs only)
+   - Kubelet restarts → reconnects to plugin → gets new state (4 only)
+
+4. **Device-Plugin Health Check Filters 4 Out**
+   - Plugin discovers 8 GPUs
+   - Health check marks 4 as "unhealthy"
+   - Plugin registers only 4 to K8s
+
+5. **Socket Timeout / Incomplete Communication**
+   - Kubelet calls plugin's ListAndWatch()
+   - Receives initial 4 devices ✅
+   - Stream hangs on sending remaining 4 ❌
+   - Kubelet timeout → registers only 4
+
+---
+
+### How to Diagnose (K8s Layer Only)
+
+**Step 1: Confirm K8s is seeing only 4**
+```bash
+$ kubectl get node <node-name> -o jsonpath='{.status.allocatable.nvidia\.com/gpu}'
+4
+
+$ kubectl describe node <node-name> | grep -A5 "Allocatable:"
+Allocatable:
+  nvidia.com/gpu: 4
+```
+
+**Step 2: Check device-plugin pod status**
+```bash
+$ kubectl get pods -n gpu-operator | grep device-plugin
+nvidia-device-plugin-abc123          0/1     CrashLoopBackOff    12
+# High restart count = pod crashing during discovery
+
+$ kubectl get pod nvidia-device-plugin-abc123 -n gpu-operator -o jsonpath='{.status.containerStatuses[0].lastState}'
+# Check: OOMKilled, Exit Code, Reason
+```
+
+**Step 3: Check device-plugin logs for K8s registration**
+```bash
+$ kubectl logs nvidia-device-plugin-abc123 -n gpu-operator | tail -30
+# Look for messages like:
+# "Registering devices: GPU 0, GPU 1, GPU 2, GPU 3"
+# "Starting ListAndWatch stream"
+# "ERROR: failed to send device update"
+# "Connection reset by peer"
+```
+
+**Step 4: Check kubelet logs on the node**
+```bash
+$ ssh <node-name>
+$ sudo journalctl -u kubelet -n 200 | grep -i "device-plugin\|nvidia\|allocatable"
+
+# Look for:
+# "device plugin socket timeout"
+# "connection reset by peer"
+# "failed to read from plugin"
+# "incomplete device list received"
+```
+
+**Step 5: Check if device-plugin socket exists and is accessible**
+```bash
+$ ssh <node-name>
+$ ls -la /var/lib/kubelet/device-plugins/nvidia.sock
+# Should exist and be readable by kubelet
+
+$ sudo netstat -an | grep nvidia
+# Should show socket in LISTEN state
+```
+
+**Step 6: Check for resource limits on device-plugin pod**
+```bash
+$ kubectl describe pod nvidia-device-plugin-abc123 -n gpu-operator
+Containers:
+  device-plugin:
+    Requests:
+      memory:  256Mi    # ← May be too low
+      cpu:     100m
+    Limits:
+      memory:  512Mi    # ← If pod uses more, it gets OOMKilled
+      cpu:     500m
+
+# If Requests/Limits too low, pod gets killed before finishing discovery
+```
+
+**Step 7: Check if device-plugin was recently restarted**
+```bash
+$ kubectl get pod nvidia-device-plugin-abc123 -n gpu-operator -o jsonpath='{.status.containerStatuses[0]}'
+# Look at: startTime, restartCount, restartPolicy
+
+# If RESTARTS > 5 in short time, something is crashing it
+```
+
+**Step 8: Look for socket communication errors**
+```bash
+$ kubectl logs nvidia-device-plugin-abc123 -n gpu-operator | grep -i "socket\|stream\|timeout\|error"
+
+# Example bad patterns:
+# "ERROR: ListAndWatch channel closed"
+# "socket: permission denied"
+# "connection refused"
+# "stream broken"
+```
+
+---
+
+### Quick Diagnostic Matrix
+
+```
+Symptom: K8s=4, Hardware=8
+
+Is device-plugin pod RUNNING?
+  ├─ YES → Go to: Check RESTARTS column
+  │        HIGH restarts? 
+  │        ├─ YES → Pod keeps crashing (OOMKilled/segfault)
+  │        │        Action: Check limits, increase memory
+  │        └─ NO → Check kubelet logs for socket errors
+  │
+  └─ NO → Pod not running
+           Is it CrashLoopBackOff?
+           ├─ YES → Check logs for why it crashed
+           └─ NO → Pod evicted/deleted
+                   Action: Check events, redeploy plugin
+
+Do kubelet logs show socket errors?
+  ├─ YES → Device-plugin socket communication broken
+  │        Action: Restart both kubelet and device-plugin
+  └─ NO → Likely partial discovery before crash
+           Action: Check device-plugin logs, increase memory limit
+```
+
+---
+
 ## Gap Covered
 
 ### Gap 1.3: No GPU-Allocatable-vs-Actual Check
