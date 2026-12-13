@@ -6,14 +6,23 @@
 kubectl get deployment,statefulset,daemonset -n <namespace> -o json | jq -r '.items[] | "\(.kind) \(.metadata.name): Desired=\(.spec.replicas // .status.desiredNumberScheduled), Ready=\(.status.readyReplicas // .status.numberReady), Available=\(.status.availableReplicas // "N/A")"'
 ```
 
+**Can be customized to specific namespace:**
+```bash
+# Monitor gpu-operator namespace
+kubectl get deployment,statefulset,daemonset -n gpu-operator -o json | jq -r '.items[] | "\(.kind) \(.metadata.name): Desired=\(.spec.replicas // .status.desiredNumberScheduled), Ready=\(.status.readyReplicas // .status.numberReady), Available=\(.status.availableReplicas // "N/A")"'
+
+# Monitor all namespaces
+kubectl get deployment,statefulset,daemonset --all-namespaces -o json | jq -r '.items[] | "\(.metadata.namespace) \(.kind) \(.metadata.name): Desired=\(.spec.replicas // .status.desiredNumberScheduled), Ready=\(.status.readyReplicas // .status.numberReady)"'
+```
+
 Alternative (human-readable table):
 ```bash
-kubectl get deployment,statefulset,daemonset -n <namespace>
+kubectl get deployment,statefulset,daemonset -n gpu-operator
 ```
 
 Specific check for single workload:
 ```bash
-kubectl get deployment <name> -n <namespace> -o jsonpath='{.spec.replicas},{.status.readyReplicas},{.status.availableReplicas}'
+kubectl get deployment <name> -n gpu-operator -o jsonpath='{.spec.replicas},{.status.readyReplicas},{.status.availableReplicas}'
 ```
 
 ## Expected Output
