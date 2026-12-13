@@ -49,10 +49,21 @@ deployment status-updater: Desired=3, Ready=2, Available=2
 daemonset device-plugin: Desired=8, Ready=6, Available=6
 ```
 
-**Problem output (DaemonSet missing on nodes):**
+**Problem output (DaemonSet missing on specific nodes):**
 ```
 daemonset nvidia-dcgm-exporter: Desired=8, Ready=6, Available=6
 # (2 nodes missing the GPU metrics collector)
+
+# To find WHICH nodes are missing the pod:
+kubectl get pods -n gpu-operator -o wide -l app=nvidia-dcgm-exporter
+# Output shows pods only on nodes: node-1, node-2, node-3, node-4, node-5, node-6
+# Missing from: node-7, node-8
+
+# This means:
+# - GPU metrics not collected from node-7 and node-8
+# - GPU health, temperature, Xid errors invisible on those 2 nodes
+# - Training jobs on those nodes have no GPU monitoring
+# - If GPU fails on node-7, it won't be detected until workload fails
 ```
 
 ## Risk
@@ -61,9 +72,10 @@ If NOT monitored, the following risks are undetected:
 
 - **Deployment stuck at 0 replicas** → Critical workload (GPU operator, device-plugin) completely offline, no GPUs available to cluster
 - **Partial rollout** → Update to 5 replicas, only 2 came up → 60% capacity lost but nothing alerts on it
-- **DaemonSet missing on node** → Device-plugin pod missing on one node → that node's GPUs become unschedulable
-- **Workload silently failing** → Desired=5, Ready=2 for hours → training workloads keep hitting scheduling failures
-- **Cascading failures** → If device-plugin is down on 2 nodes, those 2 nodes can't schedule any GPU pods, invisible to pod checks
+- **DaemonSet missing on specific node** → Device-plugin pod missing on node-5 → all GPUs on node-5 become unschedulable, invisible until training job tries to run there
+- **GPU monitoring blind spot** → DCGM exporter missing on 2 nodes → GPU temperatures, ECC errors, Xid faults not detected on those nodes until workload fails
+- **Workload silently failing** → Desired=5, Ready=2 for hours → training workloads keep hitting scheduling failures with no "workload health" alert
+- **Cascading failures** → If device-plugin is down on 2/8 nodes, those 2 nodes can't schedule any GPU pods, but only pod-level checks exist (no workload view)
 
 ## Gap Covered
 
