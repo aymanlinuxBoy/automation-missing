@@ -88,6 +88,32 @@ nvidia-dcgm-exporter-node6       1/1     Running   0          40d   10.0.0.15   
 - Training jobs on those nodes have NO GPU monitoring
 - If GPU fails on node-7, it won't be detected until workload fails
 
+**Visual illustration:**
+```
+Cluster state: DaemonSet has 8 desired, only 6 ready
+
+┌─────────────────────────────────────────────────────────────────┐
+│                       8 GPU NODES IN CLUSTER                     │
+├─────────────────────────────────────────────────────────────────┤
+│                                                                   │
+│  ✅ node-1: nvidia-dcgm-exporter RUNNING (Collecting metrics)    │
+│  ✅ node-2: nvidia-dcgm-exporter RUNNING (Collecting metrics)    │
+│  ✅ node-3: nvidia-dcgm-exporter RUNNING (Collecting metrics)    │
+│  ✅ node-4: nvidia-dcgm-exporter RUNNING (Collecting metrics)    │
+│  ✅ node-5: nvidia-dcgm-exporter RUNNING (Collecting metrics)    │
+│  ✅ node-6: nvidia-dcgm-exporter RUNNING (Collecting metrics)    │
+│                                                                   │
+│  ❌ node-7: NO POD (GPU failures will NOT be detected!)          │
+│  ❌ node-8: NO POD (GPU failures will NOT be detected!)          │
+│                                                                   │
+├─────────────────────────────────────────────────────────────────┤
+│  DESIRED: 8  |  CURRENT: 6  |  READY: 6  |  AVAILABLE: 6        │
+│                                                                   │
+│  Problem: 2 nodes are BLIND to GPU issues                        │
+│  Impact: Training jobs on node-7, node-8 have no GPU monitoring  │
+└─────────────────────────────────────────────────────────────────┘
+```
+
 ## Risk
 
 If NOT monitored, the following risks are undetected:
